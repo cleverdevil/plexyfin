@@ -1,0 +1,74 @@
+name: Build
+
+# Every push and PR: build the newest release of each Jellyfin line
+# (releases/*.json grouped by targetAbi) and run the tests. The zips are
+# kept as workflow artifacts for testing on a real server.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.pick.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: pick
+        name: Newest release per Jellyfin line
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import glob, json
+          newest = {}
+          for f in glob.glob("releases/[0-9]*.json"):
+              r = json.load(open(f))
+              line = ".".join(r["targetAbi"].split(".")[:2 if r["targetAbi"].startswith("10.") else 1])
+              key = tuple(int(p) for p in r["version"].split("."))
+              if line not in newest or key > newest[line][0]:
+                  newest[line] = (key, r["version"])
+          # lines build/package.sh can build; 10.10 is frozen once 10.11 or 12 has a release
+          keep = [l for l in ("10.10", "10.11", "12") if l in newest]
+          if len(keep) > 1 and "10.10" in keep:
+              keep.remove("10.10")
+          print("versions=" + json.dumps([newest[l][1] for l in keep]))
+          PY
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.plan.outputs.versions) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+      - name: Package
+        run: build/package.sh "${{ matrix.version }}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Plexyfin_${{ matrix.version }}
+          path: dist/Plexyfin_${{ matrix.version }}.zip
+          if-no-files-found: error
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+      - run: dotnet test Jellyfin.Plugin.Plexyfin.Tests --configuration Release
