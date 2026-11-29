@@ -31,10 +31,8 @@ jobs:
               key = tuple(int(p) for p in r["version"].split("."))
               if line not in newest or key > newest[line][0]:
                   newest[line] = (key, r["version"])
-          # lines build/package.sh can build; 10.10 is frozen once 10.11 or 12 has a release
-          keep = [l for l in ("10.10", "10.11", "12") if l in newest]
-          if len(keep) > 1 and "10.10" in keep:
-              keep.remove("10.10")
+          # the lines build/package.sh builds (10.10 and older: old scripts)
+          keep = [l for l in ("10.11", "12") if l in newest]
           print("versions=" + json.dumps([newest[l][1] for l in keep]))
           PY
 

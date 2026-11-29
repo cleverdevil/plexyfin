@@ -1,21 +1,49 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
-using Microsoft.Extensions.Logging;
-using System.Net.Http;
-using System.Xml.Linq;
-using System.Linq;
 using System.Globalization;
-using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Threading.Tasks;
+using System.Xml.Linq;
 using Jellyfin.Plugin.Plexyfin.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.Plexyfin.Plex
 {
+    /// <summary>
+    /// A Plex request that failed, with a message meant for the person configuring the plugin.
+    /// </summary>
+    public class PlexRequestException : Exception
+    {
+        /// <summary>
+        /// Initializes a new instance of the <see cref="PlexRequestException"/> class.
+        /// </summary>
+        /// <param name="message">What went wrong, phrased for the user.</param>
+        /// <param name="inner">The underlying exception.</param>
+        public PlexRequestException(string message, Exception? inner = null)
+            : base(message, inner)
+        {
+        }
+
+        /// <summary>
+        /// Gets or sets the HTTP status code Plex answered with, if it answered.
+        /// </summary>
+        public HttpStatusCode? StatusCode { get; set; }
+    }
+
     /// <summary>
     /// Client for interacting with Plex Media Server.
     /// </summary>
     public class PlexClient
     {
+        /// <summary>Items per page for list requests (newer Plex servers require paging).</summary>
+        internal const int PageSize = 500;
+
+        /// <summary>Attempts for a request Plex answers with 429 / 503 (busy).</summary>
+        private const int BusyAttempts = 4;
+
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly ILogger _logger;
         private readonly Uri _baseUrl;
@@ -38,7 +66,7 @@ namespace Jellyfin.Plugin.Plexyfin.Plex
             _token = token;
             _config = config ?? new PluginConfiguration();
         }
-        
+
         /// <summary>
         /// Initializes a new instance of the <see cref="PlexClient"/> class with string URL.
         /// </summary>
@@ -48,63 +76,31 @@ namespace Jellyfin.Plugin.Plexyfin.Plex
         /// <param name="token">The Plex API token.</param>
         /// <param name="config">The plugin configuration.</param>
         public PlexClient(IHttpClientFactory httpClientFactory, ILogger logger, string baseUrl, string token, PluginConfiguration? config = null)
+            : this(httpClientFactory, logger, new Uri(baseUrl), token, config)
         {
-            _httpClientFactory = httpClientFactory;
-            _logger = logger;
-            _baseUrl = new Uri(baseUrl);
-            _token = token;
-            _config = config ?? new PluginConfiguration();
         }
 
         /// <summary>
-        /// Gets the available libraries from Plex.
+        /// Gets the available libraries from Plex, with their folder locations.
+        /// Unlike the other calls this one throws, so a bad URL or token is reported
+        /// to the user instead of looking like a server without libraries.
         /// </summary>
         /// <returns>A list of Plex libraries.</returns>
+        /// <exception cref="PlexRequestException">Plex could not be reached or refused the request.</exception>
         public async Task<List<PlexLibrary>> GetLibraries()
         {
-            var libraries = new List<PlexLibrary>();
-            
-            try
+            var doc = await GetXmlAsync("library/sections").ConfigureAwait(false);
+            return doc.Descendants("Directory").Select(d => new PlexLibrary
             {
-                using var client = _httpClientFactory.CreateClient();
-                var url = new Uri(_baseUrl, $"library/sections?X-Plex-Token={_token}");
-                
-                var response = await client.GetAsync(url).ConfigureAwait(false);
-                response.EnsureSuccessStatusCode();
-                
-                var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                var doc = System.Xml.Linq.XDocument.Parse(content);
-                
-                foreach (var directory in doc.Descendants("Directory"))
-                {
-                    var library = new PlexLibrary
-                    {
-                        Id = directory.Attribute("key")?.Value ?? string.Empty,
-                        Title = directory.Attribute("title")?.Value ?? string.Empty,
-                        Type = directory.Attribute("type")?.Value ?? string.Empty
-                    };
-                    
-                    libraries.Add(library);
-                }
-            }
-            catch (HttpRequestException ex)
-            {
-                _logger.LogErrorGettingLibraries(ex);
-            }
-            catch (UriFormatException ex)
-            {
-                _logger.LogErrorGettingLibraries(ex);
-            }
-            catch (System.Xml.XmlException ex)
-            {
-                _logger.LogErrorGettingLibraries(ex);
-            }
-            catch (InvalidOperationException ex)
-            {
-                _logger.LogErrorGettingLibraries(ex);
-            }
-            
-            return libraries;
+                Id = d.Attribute("key")?.Value ?? string.Empty,
+                Title = d.Attribute("title")?.Value ?? string.Empty,
+                Type = d.Attribute("type")?.Value ?? string.Empty,
+                Locations = d.Elements("Location")
+                    .Select(l => l.Attribute("path")?.Value)
+                    .Where(p => !string.IsNullOrEmpty(p))
+                    .Select(p => p!)
+                    .ToList()
+            }).ToList();
         }
 
         /// <summary>
@@ -115,241 +111,121 @@ namespace Jellyfin.Plugin.Plexyfin.Plex
         public async Task<List<PlexCollection>> GetCollections(string libraryId)
         {
             var collections = new List<PlexCollection>();
-            
             try
             {
-                using var client = _httpClientFactory.CreateClient();
-                var url = new Uri(_baseUrl, $"library/sections/{libraryId}/collections?X-Plex-Token={_token}");
-                
-                var response = await client.GetAsync(url).ConfigureAwait(false);
-                response.EnsureSuccessStatusCode();
-                
-                var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                var doc = XDocument.Parse(content);
-                
-                foreach (var directory in doc.Descendants("Directory"))
+                foreach (var doc in await GetPagedXmlAsync($"library/sections/{libraryId}/collections").ConfigureAwait(false))
                 {
-                    var collection = new PlexCollection
+                    foreach (var directory in doc.Descendants("Directory"))
                     {
-                        Id = directory.Attribute("ratingKey")?.Value ?? string.Empty,
-                        Title = directory.Attribute("title")?.Value ?? string.Empty,
-                        SortTitle = directory.Attribute("titleSort")?.Value ?? string.Empty,
-                        Summary = directory.Attribute("summary")?.Value ?? string.Empty,
-                        UpdatedAt = ParseUpdatedAt(directory)
-                    };
-                    
-                    // Set thumbnail URL if available
-                    string? thumbPath = directory.Attribute("thumb")?.Value;
-                    if (!string.IsNullOrEmpty(thumbPath))
-                    {
-                        // Append Plex token to the URL to allow authenticated access
-                        string thumbWithToken = thumbPath;
-                        if (thumbWithToken.Contains('?', StringComparison.Ordinal))
+                        collections.Add(new PlexCollection
                         {
-                            thumbWithToken += $"&X-Plex-Token={_token}";
-                        }
-                        else
-                        {
-                            thumbWithToken += $"?X-Plex-Token={_token}";
-                        }
-                        collection.ThumbUrl = new Uri(_baseUrl, thumbWithToken);
+                            Id = directory.Attribute("ratingKey")?.Value ?? string.Empty,
+                            Title = directory.Attribute("title")?.Value ?? string.Empty,
+                            SortTitle = directory.Attribute("titleSort")?.Value ?? string.Empty,
+                            Summary = directory.Attribute("summary")?.Value ?? string.Empty,
+                            UpdatedAt = ParseUpdatedAt(directory),
+                            ThumbUrl = ImageUrl(directory.Attribute("thumb")?.Value),
+                            ArtUrl = ImageUrl(directory.Attribute("art")?.Value)
+                        });
                     }
-                    
-                    // Set art URL if available
-                    string? artPath = directory.Attribute("art")?.Value;
-                    if (!string.IsNullOrEmpty(artPath))
-                    {
-                        // Append Plex token to the URL to allow authenticated access
-                        string artWithToken = artPath;
-                        if (artWithToken.Contains('?', StringComparison.Ordinal))
-                        {
-                            artWithToken += $"&X-Plex-Token={_token}";
-                        }
-                        else
-                        {
-                            artWithToken += $"?X-Plex-Token={_token}";
-                        }
-                        collection.ArtUrl = new Uri(_baseUrl, artWithToken);
-                    }
-                    
-                    collections.Add(collection);
                 }
             }
-            catch (HttpRequestException ex)
+            catch (PlexRequestException ex)
             {
                 _logger.LogErrorGettingCollections(libraryId, ex);
             }
-            catch (UriFormatException ex)
-            {
-                _logger.LogErrorGettingCollections(libraryId, ex);
-            }
-            catch (System.Xml.XmlException ex)
-            {
-                _logger.LogErrorGettingCollections(libraryId, ex);
-            }
-            catch (InvalidOperationException ex)
-            {
-                _logger.LogErrorGettingCollections(libraryId, ex);
-            }
-            
+
             return collections;
         }
 
         /// <summary>
-        /// Gets all items in a Plex library.
+        /// Gets all items (movies or shows) in a Plex library.
         /// </summary>
         /// <param name="libraryId">The library ID.</param>
         /// <returns>A list of Plex items.</returns>
         public async Task<List<PlexItem>> GetLibraryItems(string libraryId)
         {
             var items = new List<PlexItem>();
-            
             try
             {
-                using var client = _httpClientFactory.CreateClient();
-                // Include external IDs (Guids) in the response for better matching
-                var url = new Uri(_baseUrl, $"library/sections/{libraryId}/all?includeGuids=1&includeExternalMedia=1&X-Plex-Token={_token}");
-                
-                var response = await client.GetAsync(url).ConfigureAwait(false);
-                response.EnsureSuccessStatusCode();
-                
-                var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                var doc = XDocument.Parse(content);
-                
-                // Look for Video elements (movies) or Directory elements (TV shows)
-                var videoElements = doc.Descendants("Video").ToList();
-                var directoryElements = doc.Descendants("Directory").ToList();
-                
-                foreach (var element in videoElements)
+                // includeGuids: external IDs for matching
+                foreach (var doc in await GetPagedXmlAsync($"library/sections/{libraryId}/all?includeGuids=1&includeExternalMedia=1").ConfigureAwait(false))
                 {
-                    var item = new PlexItem
-                    {
-                        Id = element.Attribute("ratingKey")?.Value ?? string.Empty,
-                        Title = element.Attribute("title")?.Value ?? string.Empty,
-                        Type = element.Attribute("type")?.Value ?? "movie",
-                        UpdatedAt = ParseUpdatedAt(element)
-                    };
-                    
-                    // Extract file path from Media/Part elements
-                    var mediaPart = element.Descendants("Part").FirstOrDefault();
-                    if (mediaPart != null)
-                    {
-                        item.FilePath = mediaPart.Attribute("file")?.Value;
-                        _logger.LogDebug("Extracted file path for '{0}': {1}", item.Title, item.FilePath);
-                    }
-                    
-                    // Extract external IDs from Guid elements
-                    ExtractExternalIds(element, item);
-                    
-                    // Set thumbnail URL if available
-                    string? thumbPath = element.Attribute("thumb")?.Value;
-                    if (!string.IsNullOrEmpty(thumbPath))
-                    {
-                        // Append Plex token to the URL to allow authenticated access
-                        string thumbWithToken = thumbPath;
-                        if (thumbWithToken.Contains('?', StringComparison.Ordinal))
-                        {
-                            thumbWithToken += $"&X-Plex-Token={_token}";
-                        }
-                        else
-                        {
-                            thumbWithToken += $"?X-Plex-Token={_token}";
-                        }
-                        item.ThumbUrl = new Uri(_baseUrl, thumbWithToken);
-                    }
-                    
-                    // Set art URL if available
-                    string? artPath = element.Attribute("art")?.Value;
-                    if (!string.IsNullOrEmpty(artPath))
-                    {
-                        // Append Plex token to the URL to allow authenticated access
-                        string artWithToken = artPath;
-                        if (artWithToken.Contains('?', StringComparison.Ordinal))
-                        {
-                            artWithToken += $"&X-Plex-Token={_token}";
-                        }
-                        else
-                        {
-                            artWithToken += $"?X-Plex-Token={_token}";
-                        }
-                        item.ArtUrl = new Uri(_baseUrl, artWithToken);
-                    }
-                    
-                    items.Add(item);
+                    items.AddRange(ParseItems(doc, libraryId));
                 }
-                
-                foreach (var element in directoryElements)
-                {
-                    var item = new PlexItem
-                    {
-                        Id = element.Attribute("ratingKey")?.Value ?? string.Empty,
-                        Title = element.Attribute("title")?.Value ?? string.Empty,
-                        Type = element.Attribute("type")?.Value ?? "show",
-                        UpdatedAt = ParseUpdatedAt(element)
-                    };
-                    
-                    // Extract external IDs from Guid elements
-                    ExtractExternalIds(element, item);
-                    
-                    // Set thumbnail URL if available
-                    string? thumbPath = element.Attribute("thumb")?.Value;
-                    if (!string.IsNullOrEmpty(thumbPath))
-                    {
-                        // Append Plex token to the URL to allow authenticated access
-                        string thumbWithToken = thumbPath;
-                        if (thumbWithToken.Contains('?', StringComparison.Ordinal))
-                        {
-                            thumbWithToken += $"&X-Plex-Token={_token}";
-                        }
-                        else
-                        {
-                            thumbWithToken += $"?X-Plex-Token={_token}";
-                        }
-                        item.ThumbUrl = new Uri(_baseUrl, thumbWithToken);
-                    }
-                    
-                    // Set art URL if available
-                    string? artPath = element.Attribute("art")?.Value;
-                    if (!string.IsNullOrEmpty(artPath))
-                    {
-                        // Append Plex token to the URL to allow authenticated access
-                        string artWithToken = artPath;
-                        if (artWithToken.Contains('?', StringComparison.Ordinal))
-                        {
-                            artWithToken += $"&X-Plex-Token={_token}";
-                        }
-                        else
-                        {
-                            artWithToken += $"?X-Plex-Token={_token}";
-                        }
-                        item.ArtUrl = new Uri(_baseUrl, artWithToken);
-                    }
-                    
-                    items.Add(item);
-                }
-                
+
                 _logger.LogLibraryItems(libraryId, items.Count);
             }
-            catch (HttpRequestException ex)
+            catch (PlexRequestException ex)
             {
                 _logger.LogErrorGettingLibraryItems(libraryId, ex);
             }
-            catch (UriFormatException ex)
-            {
-                _logger.LogErrorGettingLibraryItems(libraryId, ex);
-            }
-            catch (System.Xml.XmlException ex)
-            {
-                _logger.LogErrorGettingLibraryItems(libraryId, ex);
-            }
-            catch (InvalidOperationException ex)
-            {
-                _logger.LogErrorGettingLibraryItems(libraryId, ex);
-            }
-            
+
             return items;
         }
-        
+
+        /// <summary>
+        /// Gets the items in a Plex collection.
+        /// </summary>
+        /// <param name="collectionId">The collection ID.</param>
+        /// <returns>A list of Plex items.</returns>
+        public async Task<List<PlexItem>> GetCollectionItems(string collectionId)
+        {
+            // Older Plex servers answer on different paths; use the first that works.
+            var paths = new[]
+            {
+                $"library/collections/{collectionId}/children?includeGuids=1",
+                $"library/metadata/{collectionId}/children?includeGuids=1",
+                $"library/collections/{collectionId}/all?includeGuids=1",
+                $"library/metadata/{collectionId}/items?includeGuids=1",
+                $"library/collections/{collectionId}/items?includeGuids=1"
+            };
+
+            _logger.LogCollectionUrlPatterns(paths.Length, collectionId);
+            for (int i = 0; i < paths.Length; i++)
+            {
+                try
+                {
+                    _logger.LogTryingUrlPattern(i + 1, paths.Length, paths[i]);
+                    var items = new List<PlexItem>();
+                    foreach (var doc in await GetPagedXmlAsync(paths[i]).ConfigureAwait(false))
+                    {
+                        items.AddRange(ParseItems(doc, doc.Root?.Attribute("librarySectionID")?.Value));
+                    }
+
+                    _logger.LogSuccessfulUrlPattern(items.Count, i + 1);
+                    return items;
+                }
+                catch (PlexRequestException ex)
+                {
+                    _logger.LogErrorUrlPattern(i + 1, paths.Length, collectionId, ex);
+                }
+            }
+
+            _logger.LogFailedUrlPatterns(paths.Length);
+            return new List<PlexItem>();
+        }
+
+        /// <summary>
+        /// Gets the folder of a Plex show (its first Location). Only used when a show
+        /// matches several Jellyfin series and the folder is needed to pick one.
+        /// </summary>
+        /// <param name="ratingKey">The Plex item ID.</param>
+        /// <returns>The folder path as Plex sees it, or null.</returns>
+        public async Task<string?> GetItemLocation(string ratingKey)
+        {
+            try
+            {
+                var doc = await GetXmlAsync($"library/metadata/{ratingKey}").ConfigureAwait(false);
+                return doc.Descendants("Location").Select(l => l.Attribute("path")?.Value).FirstOrDefault(p => !string.IsNullOrEmpty(p));
+            }
+            catch (PlexRequestException ex)
+            {
+                _logger.LogWarning(ex, "Could not read the location of Plex item {0}", ratingKey);
+                return null;
+            }
+        }
+
         /// <summary>
         /// Gets episodes for a TV series from Plex.
         /// </summary>
@@ -358,107 +234,46 @@ namespace Jellyfin.Plugin.Plexyfin.Plex
         public async Task<List<PlexEpisode>> GetTvSeriesEpisodes(string seriesId)
         {
             var episodes = new List<PlexEpisode>();
-
             try
             {
-                using var client = _httpClientFactory.CreateClient();
-                
-                var seasons = await GetTvSeriesSeasons(seriesId).ConfigureAwait(false);
-
-                foreach (var season in seasons)
+                foreach (var season in await GetTvSeriesSeasons(seriesId).ConfigureAwait(false))
                 {
-                    // Include external IDs (Guids) in the response for better matching
-                    var url = new Uri(_baseUrl, $"library/metadata/{season.Id}/children?includeGuids=1&X-Plex-Token={_token}");
-
-                    var response = await client.GetAsync(url).ConfigureAwait(false);
-                    response.EnsureSuccessStatusCode();
-
-                    var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                    var doc = XDocument.Parse(content);
-
-                    // Look for Directory elements (seasons)
-                    var episodeElements = doc.Descendants("Video").ToList();
-
-                    foreach (var episodeElement in episodeElements)
+                    foreach (var doc in await GetPagedXmlAsync($"library/metadata/{season.Id}/children?includeGuids=1").ConfigureAwait(false))
                     {
-                        var episodeType = episodeElement.Attribute("type")?.Value ?? string.Empty;
-
-                        // Only process elements that are actually seasons
-                        if (episodeType.Equals("episode", StringComparison.OrdinalIgnoreCase))
+                        foreach (var e in doc.Descendants("Video"))
                         {
-                            var episode = new PlexEpisode
+                            if (!string.Equals(e.Attribute("type")?.Value, "episode", StringComparison.OrdinalIgnoreCase))
                             {
-                                Id = episodeElement.Attribute("ratingKey")?.Value ?? string.Empty,
-                                Title = episodeElement.Attribute("title")?.Value ?? string.Empty,
-                                Index = int.TryParse(episodeElement.Attribute("index")?.Value, out int epIndex) ? epIndex : 0,
+                                continue;
+                            }
+
+                            episodes.Add(new PlexEpisode
+                            {
+                                Id = e.Attribute("ratingKey")?.Value ?? string.Empty,
+                                Title = e.Attribute("title")?.Value ?? string.Empty,
+                                Index = int.TryParse(e.Attribute("index")?.Value, out int epIndex) ? epIndex : 0,
                                 ParentIndex = season.Index,
                                 SeriesId = seriesId,
                                 SeriesTitle = season.SeriesTitle,
-                                TvdbId = season.TvdbId, // Inherit from parent series
-                                UpdatedAt = ParseUpdatedAt(episodeElement)
-                            };
-
-                            // Set thumbnail URL if available
-                            string? thumbPath = episodeElement.Attribute("thumb")?.Value;
-                            if (!string.IsNullOrEmpty(thumbPath))
-                            {
-                                // Append Plex token to the URL to allow authenticated access
-                                string thumbWithToken = thumbPath;
-                                if (thumbWithToken.Contains('?', StringComparison.Ordinal))
-                                {
-                                    thumbWithToken += $"&X-Plex-Token={_token}";
-                                }
-                                else
-                                {
-                                    thumbWithToken += $"?X-Plex-Token={_token}";
-                                }
-                                episode.ThumbUrl = new Uri(_baseUrl, thumbWithToken);
-                            }
-
-                            // Set art URL if available
-                            string? artPath = episodeElement.Attribute("art")?.Value;
-                            if (!string.IsNullOrEmpty(artPath))
-                            {
-                                // Append Plex token to the URL to allow authenticated access
-                                string artWithToken = artPath;
-                                if (artWithToken.Contains('?', StringComparison.Ordinal))
-                                {
-                                    artWithToken += $"&X-Plex-Token={_token}";
-                                }
-                                else
-                                {
-                                    artWithToken += $"?X-Plex-Token={_token}";
-                                }
-                                episode.ArtUrl = new Uri(_baseUrl, artWithToken);
-                            }
-
-                            episodes.Add(episode);
+                                TvdbId = season.TvdbId, // inherited from the series
+                                UpdatedAt = ParseUpdatedAt(e),
+                                ThumbUrl = ImageUrl(e.Attribute("thumb")?.Value),
+                                ArtUrl = ImageUrl(e.Attribute("art")?.Value)
+                            });
                         }
                     }
                 }
 
                 _logger.LogInformation("Found {0} episodes for TV series ID {1}", episodes.Count, seriesId);
             }
-            catch (HttpRequestException ex)
+            catch (PlexRequestException ex)
             {
                 _logger.LogError(ex, "Error getting episodes for TV series ID {0}", seriesId);
-            }
-            catch (UriFormatException ex)
-            {
-                _logger.LogError(ex, "Error with URI format when getting episodes for TV series ID {0}", seriesId);
-            }
-            catch (System.Xml.XmlException ex)
-            {
-                _logger.LogError(ex, "Error parsing XML when getting episodes for TV series ID {0}", seriesId);
-            }
-            catch (InvalidOperationException ex)
-            {
-                _logger.LogError(ex, "Invalid operation when getting episodes for TV series ID {0}", seriesId);
             }
 
             return episodes;
         }
-        
+
         /// <summary>
         /// Gets seasons for a TV series from Plex.
         /// </summary>
@@ -467,341 +282,230 @@ namespace Jellyfin.Plugin.Plexyfin.Plex
         public async Task<List<PlexSeason>> GetTvSeriesSeasons(string seriesId)
         {
             var seasons = new List<PlexSeason>();
-
             try
             {
-                using var client = _httpClientFactory.CreateClient();
-                // Include external IDs (Guids) in the response for better matching
-                var url = new Uri(_baseUrl, $"library/metadata/{seriesId}/children?includeGuids=1&X-Plex-Token={_token}");
-
                 _logger.LogInformation("Getting seasons for TV series ID {0}", seriesId);
-
-                var response = await client.GetAsync(url).ConfigureAwait(false);
-                response.EnsureSuccessStatusCode();
-
-                var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                var doc = XDocument.Parse(content);
-
-                // Get the series title for reference
-                string seriesTitle = doc.Root?.Attribute("parentTitle")?.Value ?? string.Empty;
-                if (string.IsNullOrEmpty(seriesTitle))
+                foreach (var doc in await GetPagedXmlAsync($"library/metadata/{seriesId}/children?includeGuids=1").ConfigureAwait(false))
                 {
-                    seriesTitle = doc.Root?.Attribute("grandparentTitle")?.Value ?? string.Empty;
-                }
+                    var root = doc.Root;
+                    string seriesTitle = root?.Attribute("parentTitle")?.Value
+                        ?? root?.Attribute("grandparentTitle")?.Value
+                        ?? string.Empty;
 
-                // Extract series external IDs - these will be inherited by all seasons
-                string? seriesTvdbId = null;
-                var rootGuidElements = doc.Root?.Descendants("Guid").ToList() ?? new List<XElement>();
-                foreach (var guid in rootGuidElements)
-                {
-                    var id = guid.Attribute("id")?.Value;
-                    if (!string.IsNullOrEmpty(id) && id.StartsWith("tvdb://", StringComparison.OrdinalIgnoreCase))
+                    // The series' TVDb ID, inherited by every season
+                    string? seriesTvdbId = (root?.Elements("Guid") ?? Enumerable.Empty<XElement>())
+                        .Select(g => g.Attribute("id")?.Value)
+                        .Where(id => id != null && id.StartsWith("tvdb://", StringComparison.OrdinalIgnoreCase))
+                        .Select(id => id!.Substring(7))
+                        .FirstOrDefault();
+
+                    foreach (var e in doc.Descendants("Directory"))
                     {
-                        seriesTvdbId = id.Substring(7); // Remove "tvdb://" prefix
-                        _logger.LogDebug("Found TVDb ID for series '{0}': {1}", seriesTitle, seriesTvdbId);
-                        break;
-                    }
-                }
-
-                // Look for Directory elements (seasons)
-                var seasonElements = doc.Descendants("Directory").ToList();
-
-                foreach (var element in seasonElements)
-                {
-                    var seasonType = element.Attribute("type")?.Value ?? string.Empty;
-
-                    // Only process elements that are actually seasons
-                    if (seasonType.Equals("season", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var seasonIndexAttr = element.Attribute("index")?.Value;
-                        int.TryParse(seasonIndexAttr, out int seasonIndex);
-
-                        var season = new PlexSeason
+                        if (!string.Equals(e.Attribute("type")?.Value, "season", StringComparison.OrdinalIgnoreCase))
                         {
-                            Id = element.Attribute("ratingKey")?.Value ?? string.Empty,
-                            Title = element.Attribute("title")?.Value ?? string.Empty,
+                            continue;
+                        }
+
+                        int.TryParse(e.Attribute("index")?.Value, out int seasonIndex);
+                        seasons.Add(new PlexSeason
+                        {
+                            Id = e.Attribute("ratingKey")?.Value ?? string.Empty,
+                            Title = e.Attribute("title")?.Value ?? string.Empty,
                             Index = seasonIndex,
                             SeriesId = seriesId,
                             SeriesTitle = seriesTitle,
-                            TvdbId = seriesTvdbId, // Inherit from parent series
-                            UpdatedAt = ParseUpdatedAt(element)
-                        };
-
-                        // Set thumbnail URL if available
-                        string? thumbPath = element.Attribute("thumb")?.Value;
-                        if (!string.IsNullOrEmpty(thumbPath))
-                        {
-                            // Append Plex token to the URL to allow authenticated access
-                            string thumbWithToken = thumbPath;
-                            if (thumbWithToken.Contains('?', StringComparison.Ordinal))
-                            {
-                                thumbWithToken += $"&X-Plex-Token={_token}";
-                            }
-                            else
-                            {
-                                thumbWithToken += $"?X-Plex-Token={_token}";
-                            }
-                            season.ThumbUrl = new Uri(_baseUrl, thumbWithToken);
-                        }
-
-                        // Set art URL if available
-                        string? artPath = element.Attribute("art")?.Value;
-                        if (!string.IsNullOrEmpty(artPath))
-                        {
-                            // Append Plex token to the URL to allow authenticated access
-                            string artWithToken = artPath;
-                            if (artWithToken.Contains('?', StringComparison.Ordinal))
-                            {
-                                artWithToken += $"&X-Plex-Token={_token}";
-                            }
-                            else
-                            {
-                                artWithToken += $"?X-Plex-Token={_token}";
-                            }
-                            season.ArtUrl = new Uri(_baseUrl, artWithToken);
-                        }
-
-                        seasons.Add(season);
+                            TvdbId = seriesTvdbId,
+                            UpdatedAt = ParseUpdatedAt(e),
+                            ThumbUrl = ImageUrl(e.Attribute("thumb")?.Value),
+                            ArtUrl = ImageUrl(e.Attribute("art")?.Value)
+                        });
                     }
                 }
 
                 _logger.LogInformation("Found {0} seasons for TV series ID {1}", seasons.Count, seriesId);
             }
-            catch (HttpRequestException ex)
+            catch (PlexRequestException ex)
             {
                 _logger.LogError(ex, "Error getting seasons for TV series ID {0}", seriesId);
-            }
-            catch (UriFormatException ex)
-            {
-                _logger.LogError(ex, "Error with URI format when getting seasons for TV series ID {0}", seriesId);
-            }
-            catch (System.Xml.XmlException ex)
-            {
-                _logger.LogError(ex, "Error parsing XML when getting seasons for TV series ID {0}", seriesId);
-            }
-            catch (InvalidOperationException ex)
-            {
-                _logger.LogError(ex, "Invalid operation when getting seasons for TV series ID {0}", seriesId);
             }
 
             return seasons;
         }
 
         /// <summary>
-        /// Gets items in a Plex collection.
+        /// Movies (Video elements) and shows (Directory elements) in a Plex response.
         /// </summary>
-        /// <param name="collectionId">The collection ID.</param>
-        /// <returns>A list of Plex items.</returns>
-        public async Task<List<PlexItem>> GetCollectionItems(string collectionId)
+        /// <param name="doc">The Plex XML response.</param>
+        /// <param name="libraryId">The Plex library the items belong to, if known.</param>
+        /// <param name="imageUrl">Builds thumb/art URLs (null: no image URLs).</param>
+        /// <returns>The parsed items.</returns>
+        internal static IEnumerable<PlexItem> ParseItems(XDocument doc, string? libraryId, Func<string?, Uri?>? imageUrl = null)
         {
-            var items = new List<PlexItem>();
-            
-            try
+            foreach (var e in doc.Descendants("Video").Concat(doc.Descendants("Directory")))
             {
-                // Define a prioritized list of URL patterns to try
-                // Include external IDs (Guids) in the response for better matching
-                var urlPatterns = new List<Uri>
+                bool video = e.Name.LocalName == "Video";
+                var item = new PlexItem
                 {
-                    // Most common pattern
-                    new Uri(_baseUrl, $"library/collections/{collectionId}/children?includeGuids=1&X-Plex-Token={_token}"),
-
-                    // Alternative pattern for older Plex servers
-                    new Uri(_baseUrl, $"library/metadata/{collectionId}/children?includeGuids=1&X-Plex-Token={_token}"),
-
-                    // Another alternative pattern
-                    new Uri(_baseUrl, $"library/collections/{collectionId}/all?includeGuids=1&X-Plex-Token={_token}"),
-
-                    // Yet another pattern
-                    new Uri(_baseUrl, $"library/metadata/{collectionId}/items?includeGuids=1&X-Plex-Token={_token}"),
-
-                    // Last resort pattern
-                    new Uri(_baseUrl, $"library/collections/{collectionId}/items?includeGuids=1&X-Plex-Token={_token}")
+                    Id = e.Attribute("ratingKey")?.Value ?? string.Empty,
+                    Title = e.Attribute("title")?.Value ?? string.Empty,
+                    Type = e.Attribute("type")?.Value ?? (video ? "movie" : "show"),
+                    Year = int.TryParse(e.Attribute("year")?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int year) ? year : null,
+                    LibraryId = e.Attribute("librarySectionID")?.Value ?? libraryId,
+                    UpdatedAt = ParseUpdatedAt(e),
+                    // movies: the file of the first version; shows carry no path here
+                    FilePath = video ? e.Descendants("Part").Select(p => p.Attribute("file")?.Value).FirstOrDefault() : null
                 };
-                
-                // Use all patterns since MaxUrlPatternAttempts was removed
-                int maxAttempts = urlPatterns.Count;
-                _logger.LogCollectionUrlPatterns(maxAttempts, collectionId);
-                
-                using var client = _httpClientFactory.CreateClient();
-                bool success = false;
-                
-                // Try each pattern until one works or we reach the maximum attempts
-                for (int i = 0; i < maxAttempts && !success; i++)
+                if (imageUrl != null)
                 {
+                    item.ThumbUrl = imageUrl(e.Attribute("thumb")?.Value);
+                    item.ArtUrl = imageUrl(e.Attribute("art")?.Value);
+                }
+
+                ExtractExternalIds(e, item);
+                yield return item;
+            }
+        }
+
+        private IEnumerable<PlexItem> ParseItems(XDocument doc, string? libraryId) => ParseItems(doc, libraryId, ImageUrl);
+
+        /// <summary>
+        /// Image URL for a Plex thumb/art path. Jellyfin and this plugin download it as a
+        /// plain URL, so the token has to be in the query here.
+        /// </summary>
+        private Uri? ImageUrl(string? path)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return null;
+            }
+
+            var sep = path.Contains('?', StringComparison.Ordinal) ? '&' : '?';
+            return new Uri(_baseUrl, $"{path}{sep}X-Plex-Token={Uri.EscapeDataString(_token)}");
+        }
+
+        /// <summary>
+        /// Every page of a Plex list response. Plex returns at most X-Plex-Container-Size
+        /// items per request (and newer servers refuse list requests without it).
+        /// </summary>
+        private async Task<List<XDocument>> GetPagedXmlAsync(string path)
+        {
+            var pages = new List<XDocument>();
+            for (int start = 0; ; start += PageSize)
+            {
+                var doc = await GetXmlAsync(path, start).ConfigureAwait(false);
+                pages.Add(doc);
+                int returned = doc.Root?.Elements().Count(e => e.Name.LocalName is "Video" or "Directory") ?? 0;
+                int? total = int.TryParse(doc.Root?.Attribute("totalSize")?.Value, out int t) ? t : null;
+                if (returned < PageSize || (total.HasValue && start + returned >= total.Value))
+                {
+                    return pages;
+                }
+            }
+        }
+
+        /// <summary>
+        /// GET a Plex API path as XML. The token goes in a header, not the URL, so it
+        /// doesn't end up in logs; busy answers (429/503) are retried with backoff.
+        /// </summary>
+        private async Task<XDocument> GetXmlAsync(string path, int? containerStart = null)
+        {
+            var url = new Uri(_baseUrl, path);
+            using var client = _httpClientFactory.CreateClient();
+            for (int attempt = 1; ; attempt++)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Add("X-Plex-Token", _token);
+                request.Headers.Add("Accept", "application/xml");
+                if (containerStart.HasValue)
+                {
+                    request.Headers.Add("X-Plex-Container-Start", containerStart.Value.ToString(CultureInfo.InvariantCulture));
+                    request.Headers.Add("X-Plex-Container-Size", PageSize.ToString(CultureInfo.InvariantCulture));
+                }
+
+                HttpResponseMessage response;
+                try
+                {
+                    response = await client.SendAsync(request).ConfigureAwait(false);
+                }
+                catch (HttpRequestException ex)
+                {
+                    throw new PlexRequestException(DescribeConnectionFailure(ex), ex);
+                }
+                catch (TaskCanceledException ex)
+                {
+                    throw new PlexRequestException($"Plex at {_baseUrl} did not answer in time.", ex);
+                }
+
+                using (response)
+                {
+                    if (IsBusy(response.StatusCode) && attempt < BusyAttempts)
+                    {
+                        var delay = RetryDelay(response, attempt);
+                        _logger.LogWarning("Plex answered {0} for {1}; retrying in {2:0.#} s", (int)response.StatusCode, path, delay.TotalSeconds);
+                        await Task.Delay(delay).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        throw new PlexRequestException(DescribeStatus(response.StatusCode)) { StatusCode = response.StatusCode };
+                    }
+
+                    var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                     try
                     {
-                        var url = urlPatterns[i];
-                        _logger.LogTryingUrlPattern(i + 1, maxAttempts, url.ToString());
-                        
-                        var response = await client.GetAsync(url).ConfigureAwait(false);
-                        response.EnsureSuccessStatusCode();
-                        
-                        var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                        var doc = XDocument.Parse(content);
-                        
-                        // Look for Video elements (movies) or Directory elements (TV shows)
-                        var videoElements = doc.Descendants("Video").ToList();
-                        var directoryElements = doc.Descendants("Directory").ToList();
-                        
-                        foreach (var element in videoElements)
-                        {
-                            var item = new PlexItem
-                            {
-                                Id = element.Attribute("ratingKey")?.Value ?? string.Empty,
-                                Title = element.Attribute("title")?.Value ?? string.Empty,
-                                Type = element.Attribute("type")?.Value ?? "movie",
-                                UpdatedAt = ParseUpdatedAt(element)
-                            };
-                            
-                            // Extract file path from Media/Part elements
-                            var mediaPart = element.Descendants("Part").FirstOrDefault();
-                            if (mediaPart != null)
-                            {
-                                item.FilePath = mediaPart.Attribute("file")?.Value;
-                            }
-                            
-                            // Extract external IDs from Guid elements
-                            ExtractExternalIds(element, item);
-                            
-                            // Set thumbnail URL if available
-                            string? thumbPath = element.Attribute("thumb")?.Value;
-                            if (!string.IsNullOrEmpty(thumbPath))
-                            {
-                                // Append Plex token to the URL to allow authenticated access
-                                string thumbWithToken = thumbPath;
-                                if (thumbWithToken.Contains('?', StringComparison.Ordinal))
-                                {
-                                    thumbWithToken += $"&X-Plex-Token={_token}";
-                                }
-                                else
-                                {
-                                    thumbWithToken += $"?X-Plex-Token={_token}";
-                                }
-                                item.ThumbUrl = new Uri(_baseUrl, thumbWithToken);
-                            }
-                            
-                            // Set art URL if available
-                            string? artPath = element.Attribute("art")?.Value;
-                            if (!string.IsNullOrEmpty(artPath))
-                            {
-                                // Append Plex token to the URL to allow authenticated access
-                                string artWithToken = artPath;
-                                if (artWithToken.Contains('?', StringComparison.Ordinal))
-                                {
-                                    artWithToken += $"&X-Plex-Token={_token}";
-                                }
-                                else
-                                {
-                                    artWithToken += $"?X-Plex-Token={_token}";
-                                }
-                                item.ArtUrl = new Uri(_baseUrl, artWithToken);
-                            }
-                            
-                            items.Add(item);
-                        }
-                        
-                        foreach (var element in directoryElements)
-                        {
-                            var item = new PlexItem
-                            {
-                                Id = element.Attribute("ratingKey")?.Value ?? string.Empty,
-                                Title = element.Attribute("title")?.Value ?? string.Empty,
-                                Type = element.Attribute("type")?.Value ?? "show",
-                                UpdatedAt = ParseUpdatedAt(element)
-                            };
-                            
-                            // Extract external IDs from Guid elements
-                            ExtractExternalIds(element, item);
-                            
-                            // Set thumbnail URL if available
-                            string? thumbPath = element.Attribute("thumb")?.Value;
-                            if (!string.IsNullOrEmpty(thumbPath))
-                            {
-                                // Append Plex token to the URL to allow authenticated access
-                                string thumbWithToken = thumbPath;
-                                if (thumbWithToken.Contains('?', StringComparison.Ordinal))
-                                {
-                                    thumbWithToken += $"&X-Plex-Token={_token}";
-                                }
-                                else
-                                {
-                                    thumbWithToken += $"?X-Plex-Token={_token}";
-                                }
-                                item.ThumbUrl = new Uri(_baseUrl, thumbWithToken);
-                            }
-                            
-                            // Set art URL if available
-                            string? artPath = element.Attribute("art")?.Value;
-                            if (!string.IsNullOrEmpty(artPath))
-                            {
-                                // Append Plex token to the URL to allow authenticated access
-                                string artWithToken = artPath;
-                                if (artWithToken.Contains('?', StringComparison.Ordinal))
-                                {
-                                    artWithToken += $"&X-Plex-Token={_token}";
-                                }
-                                else
-                                {
-                                    artWithToken += $"?X-Plex-Token={_token}";
-                                }
-                                item.ArtUrl = new Uri(_baseUrl, artWithToken);
-                            }
-                            
-                            items.Add(item);
-                        }
-                        
-                        success = true;
-                        _logger.LogSuccessfulUrlPattern(items.Count, i + 1);
-                    }
-                    catch (HttpRequestException ex)
-                    {
-                        _logger.LogErrorUrlPattern(i + 1, maxAttempts, collectionId, ex);
-                        
-                        // Continue to the next pattern if this one failed
-                        continue;
-                    }
-                    catch (UriFormatException ex)
-                    {
-                        _logger.LogErrorUrlPattern(i + 1, maxAttempts, collectionId, ex);
-                        continue;
+                        return XDocument.Parse(content);
                     }
                     catch (System.Xml.XmlException ex)
                     {
-                        _logger.LogErrorUrlPattern(i + 1, maxAttempts, collectionId, ex);
-                        continue;
-                    }
-                    catch (InvalidOperationException ex)
-                    {
-                        _logger.LogErrorUrlPattern(i + 1, maxAttempts, collectionId, ex);
-                        continue;
+                        throw new PlexRequestException($"Plex at {_baseUrl} sent a response that isn't Plex XML. Is the URL right?", ex);
                     }
                 }
-                
-                if (!success)
-                {
-                    _logger.LogFailedUrlPatterns(maxAttempts);
-                }
             }
-            catch (HttpRequestException ex)
-            {
-                _logger.LogErrorGettingCollectionItems(collectionId, ex);
-            }
-            catch (UriFormatException ex)
-            {
-                _logger.LogErrorGettingCollectionItems(collectionId, ex);
-            }
-            catch (System.Xml.XmlException ex)
-            {
-                _logger.LogErrorGettingCollectionItems(collectionId, ex);
-            }
-            catch (InvalidOperationException ex)
-            {
-                _logger.LogErrorGettingCollectionItems(collectionId, ex);
-            }
-            
-            return items;
         }
-        
+
+        /// <summary>
+        /// Plex is busy (rate limited or temporarily unavailable): worth retrying.
+        /// </summary>
+        internal static bool IsBusy(HttpStatusCode code) => code is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable;
+
+        /// <summary>
+        /// How long to wait before retrying a busy answer: Retry-After if Plex sent one
+        /// (capped at 30 s), otherwise 1, 2, 4 s.
+        /// </summary>
+        internal static TimeSpan RetryDelay(HttpResponseMessage response, int attempt)
+        {
+            var retryAfter = response.Headers.RetryAfter?.Delta;
+            if (retryAfter.HasValue && retryAfter.Value > TimeSpan.Zero)
+            {
+                return retryAfter.Value > TimeSpan.FromSeconds(30) ? TimeSpan.FromSeconds(30) : retryAfter.Value;
+            }
+
+            return TimeSpan.FromSeconds(1 << (attempt - 1));
+        }
+
+        private string DescribeStatus(HttpStatusCode code) => code switch
+        {
+            HttpStatusCode.Unauthorized => "Plex refused the token (401 Unauthorized). Check the Plex token in the plugin settings.",
+            HttpStatusCode.Forbidden => "Plex refused access (403 Forbidden). The token's account may not have access to this server.",
+            HttpStatusCode.NotFound => $"Plex at {_baseUrl} answered 404 Not Found. Is the URL the Plex server itself (usually port 32400)?",
+            _ => $"Plex at {_baseUrl} answered {(int)code} {code}."
+        };
+
+        private string DescribeConnectionFailure(HttpRequestException ex)
+        {
+            var socket = ex.InnerException as SocketException;
+            return socket?.SocketErrorCode switch
+            {
+                SocketError.HostNotFound or SocketError.TryAgain => $"Could not resolve the Plex host in {_baseUrl}. Check the URL.",
+                SocketError.ConnectionRefused => $"Nothing is listening at {_baseUrl}. Check the URL and port (usually 32400).",
+                SocketError.HostUnreachable or SocketError.NetworkUnreachable =>
+                    $"No route to {_baseUrl} from the Jellyfin server. In Docker, the Jellyfin container must be able to reach the Plex host (try the host's LAN IP).",
+                SocketError.TimedOut => $"Connecting to {_baseUrl} timed out. Check the URL and that Plex is running.",
+                _ => $"Could not connect to Plex at {_baseUrl}: {ex.Message}"
+            };
+        }
+
         /// <summary>
         /// Parses the "updatedAt" attribute (a Unix epoch timestamp in seconds) from a Plex
         /// XML element, if present.
@@ -821,71 +525,33 @@ namespace Jellyfin.Plugin.Plexyfin.Plex
         }
 
         /// <summary>
-        /// Extracts external IDs from Plex XML element.
+        /// Reads imdb://, tmdb:// and tvdb:// IDs from the element's Guid children.
         /// </summary>
         /// <param name="element">The XML element containing the item data.</param>
         /// <param name="item">The PlexItem to populate with external IDs.</param>
-        private void ExtractExternalIds(XElement element, PlexItem item)
+        private static void ExtractExternalIds(XElement element, PlexItem item)
         {
-            _logger.LogDebug("Extracting external IDs for '{0}'", item.Title);
-            
-            // Log the element structure for debugging
-            _logger.LogDebug("Element name: {0}, has {1} attributes", element.Name.LocalName, element.Attributes().Count());
-            
-            // Log first few attributes
-            foreach (var attr in element.Attributes().Take(5))
+            var guids = element.Elements("Guid").ToList();
+            if (guids.Count == 0)
             {
-                _logger.LogDebug("  Attribute: {0} = {1}", attr.Name.LocalName, attr.Value);
+                guids = element.Descendants("Guid").ToList();
             }
-            
-            // Check if we need to look at a different level - Plex might put Guid as direct children
-            var guidElements = element.Elements("Guid").ToList();
-            if (guidElements.Count == 0)
+
+            foreach (var id in guids.Select(g => g.Attribute("id")?.Value).Where(v => !string.IsNullOrEmpty(v)))
             {
-                _logger.LogDebug("No direct Guid children found, searching descendants...");
-                guidElements = element.Descendants("Guid").ToList();
-            }
-            
-            _logger.LogDebug("Found {0} Guid elements for '{1}'", guidElements.Count, item.Title);
-            
-            foreach (var guid in guidElements)
-            {
-                var id = guid.Attribute("id")?.Value;
-                if (string.IsNullOrEmpty(id))
+                if (id!.StartsWith("imdb://", StringComparison.OrdinalIgnoreCase))
                 {
-                    _logger.LogWarning("Found Guid element with empty id attribute for '{0}'", item.Title);
-                    continue;
+                    item.ImdbId ??= id.Substring(7);
                 }
-                
-                _logger.LogDebug("Processing Guid: '{0}' for '{1}'", id, item.Title);
-                
-                // Parse IMDb ID (format: imdb://tt1234567)
-                if (id.StartsWith("imdb://", StringComparison.OrdinalIgnoreCase))
-                {
-                    item.ImdbId = id.Substring(7); // Remove "imdb://" prefix
-                    _logger.LogDebug("Extracted IMDb ID: '{0}' for '{1}'", item.ImdbId, item.Title);
-                }
-                // Parse TMDb ID (format: tmdb://12345)
                 else if (id.StartsWith("tmdb://", StringComparison.OrdinalIgnoreCase))
                 {
-                    item.TmdbId = id.Substring(7); // Remove "tmdb://" prefix
-                    _logger.LogDebug("Extracted TMDb ID: '{0}' for '{1}'", item.TmdbId, item.Title);
+                    item.TmdbId ??= id.Substring(7);
                 }
-                // Parse TVDb ID (format: tvdb://12345)
                 else if (id.StartsWith("tvdb://", StringComparison.OrdinalIgnoreCase))
                 {
-                    item.TvdbId = id.Substring(7); // Remove "tvdb://" prefix
-                    _logger.LogDebug("Extracted TVDb ID: '{0}' for '{1}'", item.TvdbId, item.Title);
-                }
-                else
-                {
-                    _logger.LogDebug("Unknown Guid format: '{0}' for '{1}'", id, item.Title);
+                    item.TvdbId ??= id.Substring(7);
                 }
             }
-            
-            // Log summary of external IDs found
-            _logger.LogDebug("External IDs extracted for '{0}': IMDb={1}, TMDb={2}, TVDb={3}", 
-                item.Title, item.ImdbId ?? "null", item.TmdbId ?? "null", item.TvdbId ?? "null");
         }
     }
 }
