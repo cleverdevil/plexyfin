@@ -1,0 +1,30 @@
+name: Verify release
+
+# Manual: build releases/<version>.json from the selected ref and check it
+# is equivalent to the zip published on GitHub Releases for that version
+# (build/compare-release.sh: same files, meta.json, assembly manifest,
+# types and decompiled source).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published version to compare against (e.g. 0.6.3.0)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+      - run: dotnet tool install -g ilspycmd
+      - run: build/package.sh "${{ inputs.version }}" dist
+      - run: build/compare-release.sh "dist/Plexyfin_${{ inputs.version }}.zip" "${{ inputs.version }}"

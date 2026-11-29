@@ -1,5 +1,36 @@
 # Build and Release Process
 
+## CI (GitHub Actions)
+
+`releases/<version>.json` is the single source of truth. It becomes the
+zip's `meta.json` as is, and its `targetAbi` picks the Jellyfin line the
+plugin is built for:
+
+| targetAbi | Jellyfin packages | .NET |
+|---|---|---|
+| `10.10.x` | 10.10.7 | net8.0 |
+| `10.11.x` | 10.11 | net9.0 |
+| `12.x` | 12 | net10.0 |
+
+- **Build** (`.github/workflows/build.yml`, every push and PR): builds the
+  newest release of each Jellyfin line, uploads the zips as workflow
+  artifacts, and runs the tests.
+- **Release** (`release.yml`, on tag `v<version>`): builds that version,
+  publishes the GitHub release with the zip, and opens a PR adding the
+  version to `metadata/stable/manifest.json`. Merging the PR publishes it to
+  Jellyfin servers. Releases for different Jellyfin lines can be tagged on
+  the same commit; the manifest stays sorted newest first, and Jellyfin
+  offers each server the highest version whose targetAbi it supports.
+- **Verify release** (`verify-release.yml`, manual): rebuilds a version and
+  checks it is equivalent to the zip published on GitHub Releases
+  (`build/compare-release.sh`: files, meta.json, assembly manifest, types,
+  decompiled source).
+
+Locally: `build/package.sh <version> [outdir]` (Linux or macOS, needs the
+.NET SDK for that line, `python3` and `zip`).
+
+The shell scripts described below are the previous, macOS-only process.
+
 This document explains the build and release process for the Plexyfin plugin.
 
 ## Overview
