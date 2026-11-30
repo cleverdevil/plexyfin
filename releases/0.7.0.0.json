@@ -1,0 +1,13 @@
+{
+  "name": "Plexyfin",
+  "id": "b9f0c474-e9a8-4292-ae41-eb3c1542f4cd",
+  "guid": "b9f0c474-e9a8-4292-ae41-eb3c1542f4cd",
+  "version": "0.7.0.0",
+  "overview": "Plugin for Jellyfin that syncs collections and artwork from Plex to Jellyfin",
+  "description": "Syncs collections, artwork, and their metadata from your Plex Media Server to Jellyfin.",
+  "owner": "cleverdevil",
+  "category": "Metadata",
+  "targetAbi": "12.0.0.0",
+  "changelog": "- Built for Jellyfin 12 (.NET 10); Jellyfin 10.11 servers stay on 0.6.4, which has the same fixes\n- Fix the default sync schedule: on Jellyfin 10.11+ the interval setting was ignored and syncs ran daily\n- Fix collections dropping one of two copies of a title that share IDs (e.g. an official cut and a fan edit)\n- Match items within the right library when a title is in two (HD and 4K): no more crosstalk (#45, #41)\n- Never guess: an item that still matches several Jellyfin items is skipped and logged\n- Movies only match movies and shows only shows; the title fallback also checks the year (#34)\n- Test Connection reports why it failed (bad token, wrong URL, unreachable from Docker) and only saves a working URL and token (#43, #40)\n- Page through large Plex responses, required by newer Plex servers (#28)\n- Retry when Plex answers busy (429/503) during artwork downloads (#30)\n- The Plex token is sent as a header instead of in request URLs\n- Settings page: hardened against proxies and plugins that inject into </body> (#46)\n- Thanks to cHILLa-1 for the first Jellyfin 12 port (#42)",
+  "imageUrl": "https://raw.githubusercontent.com/cleverdevil/plexyfin/main/metadata/stable/banner.jpg"
+}
