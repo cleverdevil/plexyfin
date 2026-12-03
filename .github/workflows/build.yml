@@ -61,6 +61,10 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        jellyfin: ["10.11", "12"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
@@ -69,4 +73,4 @@ jobs:
             8.0.x
             9.0.x
             10.0.x
-      - run: dotnet test Jellyfin.Plugin.Plexyfin.Tests --configuration Release
+      - run: dotnet test Jellyfin.Plugin.Plexyfin.Tests --configuration Release -p:JellyfinTarget=${{ matrix.jellyfin }}
