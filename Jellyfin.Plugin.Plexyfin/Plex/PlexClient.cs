@@ -368,19 +368,38 @@ namespace Jellyfin.Plugin.Plexyfin.Plex
 
         private IEnumerable<PlexItem> ParseItems(XDocument doc, string? libraryId) => ParseItems(doc, libraryId, ImageUrl);
 
+        private Uri? ImageUrl(string? path) => BuildImageUrl(_baseUrl, path);
+
         /// <summary>
-        /// Image URL for a Plex thumb/art path. Jellyfin and this plugin download it as a
-        /// plain URL, so the token has to be in the query here.
+        /// Image URL for a Plex thumb/art path. It carries no token, so it is safe to log;
+        /// downloads add the token as a header (<see cref="ImageRequest"/>).
         /// </summary>
-        private Uri? ImageUrl(string? path)
+        /// <param name="baseUrl">The Plex server URL.</param>
+        /// <param name="path">The thumb/art attribute from a Plex response.</param>
+        /// <returns>The absolute image URL, or null when Plex gave none.</returns>
+        internal static Uri? BuildImageUrl(Uri baseUrl, string? path)
+            => string.IsNullOrEmpty(path) ? null : new Uri(baseUrl, path);
+
+        /// <summary>
+        /// A GET for a Plex image. The token goes in a header, and only to the Plex server
+        /// itself: a thumb that points at another host (some agents store absolute URLs)
+        /// is fetched without it.
+        /// </summary>
+        /// <param name="url">The image URL.</param>
+        /// <param name="plexBaseUrl">The Plex server URL.</param>
+        /// <param name="token">The Plex token.</param>
+        /// <returns>The request; the caller disposes it.</returns>
+        internal static HttpRequestMessage ImageRequest(Uri url, Uri plexBaseUrl, string? token)
         {
-            if (string.IsNullOrEmpty(path))
+            var request = new HttpRequestMessage(HttpMethod.Get, url);
+            bool samePlexServer = Uri.Compare(
+                url, plexBaseUrl, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) == 0;
+            if (samePlexServer && !string.IsNullOrEmpty(token))
             {
-                return null;
+                request.Headers.Add("X-Plex-Token", token);
             }
 
-            var sep = path.Contains('?', StringComparison.Ordinal) ? '&' : '?';
-            return new Uri(_baseUrl, $"{path}{sep}X-Plex-Token={Uri.EscapeDataString(_token)}");
+            return request;
         }
 
         /// <summary>
