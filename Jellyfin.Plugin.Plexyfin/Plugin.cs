@@ -149,7 +149,10 @@ namespace Jellyfin.Plugin.Plexyfin
                 {
                     new TaskTriggerInfo
                     {
-                        Type = TaskTriggerInfo.TriggerInterval,
+                        // An enum since Jellyfin 10.11. The old string constant no longer
+                        // exists, and referencing it made this whole method throw, so
+                        // Jellyfin fell back to a daily trigger whatever the settings said.
+                        Type = TaskTriggerInfoType.IntervalTrigger,
                         IntervalTicks = TimeSpan.FromHours(interval).Ticks
                     }
                 };
@@ -186,7 +189,7 @@ namespace Jellyfin.Plugin.Plexyfin
             // Log version information for diagnostics
             var version = GetType().Assembly.GetName().Version;
             var assemblyVersion = version != null ? version.ToString() : "Unknown";
-            _logger.LogPluginVersionInfo("0.6.3.0", assemblyVersion);
+            _logger.LogPluginVersionInfo(assemblyVersion, assemblyVersion);
 
             // Log configuration (without sensitive data like API keys)
             try

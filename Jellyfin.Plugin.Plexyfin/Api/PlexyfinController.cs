@@ -1,4 +1,3 @@
-using MediaBrowser.Controller.Persistence;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -29,9 +28,6 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.Plexyfin.Api
 {
     /// <summary>
-    /// Provides fast lookup of Jellyfin items by external IDs.
-    /// </summary>
-    /// <summary>
     /// Represents a collection that may span multiple Plex libraries (e.g., mixed movies and TV shows).
     /// </summary>
     internal class MergedCollection
@@ -40,163 +36,6 @@ namespace Jellyfin.Plugin.Plexyfin.Api
         public string SortTitle { get; set; } = string.Empty;
         public string Summary { get; set; } = string.Empty;
         public List<PlexCollection> Collections { get; set; } = new List<PlexCollection>();
-    }
-
-    internal class JellyfinItemIndex
-    {
-        // Changed to support multiple items per external ID (for multi-version scenarios)
-        private readonly Dictionary<string, List<BaseItem>> _imdbIndex = new Dictionary<string, List<BaseItem>>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, List<BaseItem>> _tmdbIndex = new Dictionary<string, List<BaseItem>>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, List<BaseItem>> _tvdbIndex = new Dictionary<string, List<BaseItem>>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, BaseItem> _titleIndex = new Dictionary<string, BaseItem>(StringComparer.OrdinalIgnoreCase);
-        private readonly List<BaseItem> _allItems = new List<BaseItem>();
-        private readonly ILogger _logger;
-
-        public JellyfinItemIndex(ILogger logger)
-        {
-            _logger = logger;
-        }
-
-        /// <summary>
-        /// Builds the index from a list of Jellyfin items.
-        /// </summary>
-        public void BuildIndex(IReadOnlyList<BaseItem> items)
-        {
-            _logger.LogInformation("Building Jellyfin item index for {0} items", items.Count);
-            
-            _allItems.AddRange(items);
-            
-            foreach (var item in items)
-            {
-                // Index by title (for fallback matching)
-                if (!string.IsNullOrEmpty(item.Name))
-                {
-                    _titleIndex[item.Name] = item;
-                }
-                
-                // Index by external IDs (now supporting multiple items per ID)
-                if (item.ProviderIds.TryGetValue("Imdb", out var imdbId) && !string.IsNullOrEmpty(imdbId))
-                {
-                    if (!_imdbIndex.ContainsKey(imdbId))
-                    {
-                        _imdbIndex[imdbId] = new List<BaseItem>();
-                    }
-                    _imdbIndex[imdbId].Add(item);
-                }
-                
-                if (item.ProviderIds.TryGetValue("Tmdb", out var tmdbId) && !string.IsNullOrEmpty(tmdbId))
-                {
-                    if (!_tmdbIndex.ContainsKey(tmdbId))
-                    {
-                        _tmdbIndex[tmdbId] = new List<BaseItem>();
-                    }
-                    _tmdbIndex[tmdbId].Add(item);
-                }
-                
-                if (item.ProviderIds.TryGetValue("Tvdb", out var tvdbId) && !string.IsNullOrEmpty(tvdbId))
-                {
-                    if (!_tvdbIndex.ContainsKey(tvdbId))
-                    {
-                        _tvdbIndex[tvdbId] = new List<BaseItem>();
-                    }
-                    _tvdbIndex[tvdbId].Add(item);
-                }
-            }
-            
-            _logger.LogInformation("Index built: {0} IMDb, {1} TMDb, {2} TVDb, {3} titles indexed", 
-                _imdbIndex.Count, _tmdbIndex.Count, _tvdbIndex.Count, _titleIndex.Count);
-        }
-
-        /// <summary>
-        /// Finds a Jellyfin item matching the given Plex item.
-        /// Uses file path matching to disambiguate when multiple versions exist.
-        /// </summary>
-        public BaseItem? FindMatch(PlexItem plexItem)
-        {
-            // Get all candidates by external IDs
-            var candidates = GetCandidatesByExternalIds(plexItem);
-            
-            if (candidates.Count == 0)
-            {
-                // No external ID matches - try title fallback
-                if (!string.IsNullOrEmpty(plexItem.Title) && _titleIndex.TryGetValue(plexItem.Title, out var titleMatch))
-                {
-                    _logger.LogDebug("Matched '{0}' by title", plexItem.Title);
-                    return titleMatch;
-                }
-                
-                _logger.LogDebug("No match found for '{0}'", plexItem.Title);
-                return null;
-            }
-            
-            if (candidates.Count == 1)
-            {
-                // Single match - no ambiguity
-                _logger.LogDebug("Matched '{0}' by external ID (single match)", plexItem.Title);
-                return candidates[0];
-            }
-            
-            // Multiple matches - use file path to disambiguate
-            if (!string.IsNullOrEmpty(plexItem.FilePath))
-            {
-                var bestMatch = candidates
-                    .Select(c => new { 
-                        Item = c, 
-                        Score = PathMatcher.GetMatchingSegments(plexItem.FilePath, c.Path) 
-                    })
-                    .Where(x => x.Score >= 2)  // Require at least filename + parent folder
-                    .OrderByDescending(x => x.Score)
-                    .FirstOrDefault();
-                
-                if (bestMatch != null)
-                {
-                    _logger.LogDebug("Matched '{0}' by file path ({1} segments matched)", 
-                        plexItem.Title, bestMatch.Score);
-                    return bestMatch.Item;
-                }
-            }
-            
-            _logger.LogWarning("Multiple matches found for '{0}' but couldn't disambiguate by path", plexItem.Title);
-            // Return first match as fallback, or null based on preference
-            return candidates.FirstOrDefault();
-        }
-        
-        /// <summary>
-        /// Gets all candidate Jellyfin items that match the Plex item's external IDs.
-        /// </summary>
-        private List<BaseItem> GetCandidatesByExternalIds(PlexItem plexItem)
-        {
-            var candidates = new HashSet<BaseItem>();
-            
-            // Try IMDb ID
-            if (!string.IsNullOrEmpty(plexItem.ImdbId) && _imdbIndex.TryGetValue(plexItem.ImdbId, out var imdbMatches))
-            {
-                foreach (var match in imdbMatches)
-                {
-                    candidates.Add(match);
-                }
-            }
-            
-            // Try TMDb ID
-            if (!string.IsNullOrEmpty(plexItem.TmdbId) && _tmdbIndex.TryGetValue(plexItem.TmdbId, out var tmdbMatches))
-            {
-                foreach (var match in tmdbMatches)
-                {
-                    candidates.Add(match);
-                }
-            }
-            
-            // Try TVDb ID
-            if (!string.IsNullOrEmpty(plexItem.TvdbId) && _tvdbIndex.TryGetValue(plexItem.TvdbId, out var tvdbMatches))
-            {
-                foreach (var match in tvdbMatches)
-                {
-                    candidates.Add(match);
-                }
-            }
-            
-            return candidates.ToList();
-        }
     }
 
     /// <summary>
@@ -212,9 +51,6 @@ namespace Jellyfin.Plugin.Plexyfin.Api
         private readonly IProviderManager? _providerManager;
         private readonly IFileSystem? _fileSystem;
         private readonly ILogger<PlexyfinController> _logger;
-        private readonly IUserManager? _userManager;
-        private readonly IUserDataManager? _userDataManager;
-        private readonly IItemRepository _itemRepository;
 
         // Static field to track ongoing sync operations
         private static readonly Dictionary<string, SyncStatus> ActiveSyncs = new Dictionary<string, SyncStatus>();
@@ -306,18 +142,13 @@ namespace Jellyfin.Plugin.Plexyfin.Api
         /// <param name="providerManager">Instance of the <see cref="IProviderManager"/>. Can be null.</param>
         /// <param name="fileSystem">Instance of the <see cref="IFileSystem"/>. Can be null.</param>
         /// <param name="logger">Instance of the <see cref="ILogger{T}"/>.</param>
-        /// <param name="userManager">Instance of the <see cref="IUserManager"/>. Can be null.</param>
-        /// <param name="userDataManager">Instance of the <see cref="IUserDataManager"/>. Can be null.</param>
         public PlexyfinController(
             ILibraryManager libraryManager,
             ICollectionManager collectionManager,
             IHttpClientFactory httpClientFactory,
             IProviderManager? providerManager,
             IFileSystem? fileSystem,
-            ILogger<PlexyfinController> logger,
-            IItemRepository itemRepository = null,
-            IUserManager? userManager = null,
-            IUserDataManager? userDataManager = null)
+            ILogger<PlexyfinController> logger)
         {
             _libraryManager = libraryManager ?? throw new ArgumentNullException(nameof(libraryManager));
             _collectionManager = collectionManager ?? throw new ArgumentNullException(nameof(collectionManager));
@@ -325,9 +156,53 @@ namespace Jellyfin.Plugin.Plexyfin.Api
             _providerManager = providerManager; // Can be null
             _fileSystem = fileSystem; // Can be null
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-            _userManager = userManager; // Can be null
-            _userDataManager = userDataManager; // Can be null
-            _itemRepository = itemRepository;
+        }
+
+        /// <summary>
+        /// Downloads Plex artwork, retrying while Plex answers 429 / 503 (busy during a
+        /// large sync, #30).
+        /// </summary>
+        private async Task<HttpResponseMessage> GetPlexImageAsync(HttpClient httpClient, Uri url)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                var response = await httpClient.GetAsync(url).ConfigureAwait(false);
+                if (!PlexClient.IsBusy(response.StatusCode) || attempt >= 4)
+                {
+                    return response;
+                }
+
+                var delay = PlexClient.RetryDelay(response, attempt);
+                response.Dispose();
+                _logger.LogWarning("Plex answered busy for an image; retrying in {0:0.#} s", delay.TotalSeconds);
+                await Task.Delay(delay).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Matches a Plex item. A show that matches several Jellyfin series is retried
+        /// with its folder (Plex list responses carry no path for shows, so it is only
+        /// fetched when needed).
+        /// </summary>
+        private async Task<BaseItem?> MatchAsync(JellyfinItemIndex index, PlexClient plexClient, PlexItem plexItem)
+        {
+            var result = index.Match(plexItem);
+            if (result.IsAmbiguous && string.IsNullOrEmpty(plexItem.FilePath)
+                && string.Equals(plexItem.Type, "show", StringComparison.OrdinalIgnoreCase))
+            {
+                plexItem.FilePath = await plexClient.GetItemLocation(plexItem.Id).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(plexItem.FilePath))
+                {
+                    result = index.Match(plexItem);
+                }
+                else
+                {
+                    _logger.LogWarning("Skipping '{0}': it matches {1} Jellyfin series and Plex gave no folder to tell them apart",
+                        plexItem.Title, result.Candidates);
+                }
+            }
+
+            return result.Item;
         }
 
         /// <summary>
@@ -431,7 +306,29 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                 IncludeItemTypes = new[] { BaseItemKind.Movie, BaseItemKind.Series }
             });
             
-            jellyfinIndex.BuildIndex(allJellyfinItems);
+            var jellyfinLibraries = _libraryManager.GetVirtualFolders()
+                .Select(f => new JellyfinLibrary(f.Name, f.Locations ?? Array.Empty<string>()))
+                .ToList();
+            jellyfinIndex.BuildIndex(allJellyfinItems, jellyfinLibraries);
+
+            // Pair Plex libraries with Jellyfin libraries so a title that exists in two
+            // libraries (HD and 4K) is matched in the right one. This is also the first
+            // Plex request: a bad URL or token stops the sync here with a clear message.
+            try
+            {
+                jellyfinIndex.PairLibraries(await plexClient.GetLibraries().ConfigureAwait(false));
+            }
+            catch (PlexRequestException ex)
+            {
+                _logger.LogError(ex, "Sync stopped: {0}", ex.Message);
+                if (syncStatus != null)
+                {
+                    syncStatus.Message = ex.Message;
+                }
+
+                throw;
+            }
+
             _logger.LogInformation("Jellyfin item index ready");
 
             // Sync library item artwork if enabled (this happens first to ensure all items have artwork before collections)
@@ -614,7 +511,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
         /// <summary>
         /// Deletes a collection from Jellyfin based on a Plex collection.
         /// </summary>
-        /// <param name="collectionTitle">The title of the Plex collection to delete from Jellyfin.</param>
+        /// <param name="collectionName">The name of the collection to delete from Jellyfin.</param>
         /// <param name="dryRun">If true, changes will not be applied, only reported.</param>
         /// <param name="syncStatus">Optional sync status object for progress tracking.</param>
         /// <returns>A boolean indicating whether the deletion was successful.</returns>
@@ -689,6 +586,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
         /// Syncs collections from Plex to Jellyfin.
         /// </summary>
         /// <param name="plexClient">The Plex client.</param>
+        /// <param name="jellyfinIndex">The Jellyfin item index used to match Plex items.</param>
         /// <param name="dryRun">If true, changes will not be applied, only reported.</param>
         /// <param name="syncStatus">Optional sync status object for progress tracking.</param>
         /// <returns>A tuple containing the number of collections added and updated along with the collection details.</returns>
@@ -820,22 +718,17 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                             // Add unique items to the merged list (avoid duplicates across libraries)
                             foreach (var plexItem in plexItems)
                             {
-                                // Check if we already have this item (by external IDs)
-                                var existingItem = allPlexItems.FirstOrDefault(existing => 
-                                    (!string.IsNullOrEmpty(plexItem.ImdbId) && plexItem.ImdbId == existing.ImdbId) ||
-                                    (!string.IsNullOrEmpty(plexItem.TmdbId) && plexItem.TmdbId == existing.TmdbId) ||
-                                    (!string.IsNullOrEmpty(plexItem.TvdbId) && plexItem.TvdbId == existing.TvdbId) ||
-                                    (string.IsNullOrEmpty(plexItem.ImdbId) && string.IsNullOrEmpty(plexItem.TmdbId) && 
-                                     string.IsNullOrEmpty(plexItem.TvdbId) && plexItem.Title.Equals(existing.Title, StringComparison.OrdinalIgnoreCase)));
-                                
-                                if (existingItem == null)
+                                // The same Plex item can only appear once. Two Plex items that share
+                                // external IDs (an official cut and a fan edit, or one film in an HD
+                                // and a 4K library) are different items: keep both.
+                                if (allPlexItems.Any(existing => existing.Id == plexItem.Id))
                                 {
-                                    allPlexItems.Add(plexItem);
-                                    _logger.LogDebug("Added '{0}' to merged collection", plexItem.Title);
+                                    _logger.LogDebug("Skipped duplicate item '{0}' in merged collection", plexItem.Title);
                                 }
                                 else
                                 {
-                                    _logger.LogDebug("Skipped duplicate item '{0}' in merged collection", plexItem.Title);
+                                    allPlexItems.Add(plexItem);
+                                    _logger.LogDebug("Added '{0}' to merged collection", plexItem.Title);
                                 }
                             }
                         }
@@ -847,10 +740,13 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                         var jellyfinItems = new List<Guid>();
                         foreach (var plexItem in allPlexItems)
                         {
-                            // Use the efficient index lookup
-                            var jellyfinItem = jellyfinIndex.FindMatch(plexItem);
+                            var jellyfinItem = await MatchAsync(jellyfinIndex, plexClient, plexItem).ConfigureAwait(false);
 
-                            if (jellyfinItem != null)
+                            if (jellyfinItem != null && jellyfinItems.Contains(jellyfinItem.Id))
+                            {
+                                _logger.LogDebug("'{0}' is already in the collection", plexItem.Title);
+                            }
+                            else if (jellyfinItem != null)
                             {
                                 jellyfinItems.Add(jellyfinItem.Id);
                                 matchedItemTitles.Add(plexItem.Title);
@@ -1059,7 +955,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                 {
                     _logger.LogDownloadingThumbnail("collection", plexCollection.ThumbUrl.ToString());
 
-                    var response = await httpClient.GetAsync(plexCollection.ThumbUrl).ConfigureAwait(false);
+                    var response = await GetPlexImageAsync(httpClient, plexCollection.ThumbUrl).ConfigureAwait(false);
                     response.EnsureSuccessStatusCode();
 
                     // Get content type from the response if available
@@ -1142,7 +1038,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                 {
                     _logger.LogDownloadingArt(plexCollection.ArtUrl.ToString());
 
-                    var response = await httpClient.GetAsync(plexCollection.ArtUrl).ConfigureAwait(false);
+                    var response = await GetPlexImageAsync(httpClient, plexCollection.ArtUrl).ConfigureAwait(false);
                     response.EnsureSuccessStatusCode();
 
                     // Get content type from the response if available
@@ -1492,7 +1388,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                     // Clear existing Primary images before saving the new one
                     await ClearItemImages(jellyEpisode, ImageType.Primary).ConfigureAwait(false);
 
-                    var response = await httpClient.GetAsync(plexEpisode.ThumbUrl).ConfigureAwait(false);
+                    var response = await GetPlexImageAsync(httpClient, plexEpisode.ThumbUrl).ConfigureAwait(false);
                     response.EnsureSuccessStatusCode();
 
                     string mimeType = response.Content.Headers.ContentType?.MediaType ?? GetMimeTypeFromUrl(plexEpisode.ThumbUrl.ToString());
@@ -1595,7 +1491,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                     // Clear existing Primary images before saving the new one
                     await ClearItemImages(jellySeason, ImageType.Primary).ConfigureAwait(false);
 
-                    var response = await httpClient.GetAsync(plexSeason.ThumbUrl).ConfigureAwait(false);
+                    var response = await GetPlexImageAsync(httpClient, plexSeason.ThumbUrl).ConfigureAwait(false);
                     response.EnsureSuccessStatusCode();
 
                     // Get content type from the response if available
@@ -1676,7 +1572,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                     // Clear existing Backdrop images before saving the new one
                     await ClearItemImages(jellySeason, ImageType.Backdrop).ConfigureAwait(false);
 
-                    var response = await httpClient.GetAsync(plexSeason.ArtUrl).ConfigureAwait(false);
+                    var response = await GetPlexImageAsync(httpClient, plexSeason.ArtUrl).ConfigureAwait(false);
                     response.EnsureSuccessStatusCode();
 
                     // Get content type from the response if available
@@ -1984,7 +1880,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                     // Clear existing Primary images before saving the new one
                     await ClearItemImages(jellyfinItem, ImageType.Primary).ConfigureAwait(false);
 
-                    var response = await httpClient.GetAsync(plexItem.ThumbUrl).ConfigureAwait(false);
+                    var response = await GetPlexImageAsync(httpClient, plexItem.ThumbUrl).ConfigureAwait(false);
                     response.EnsureSuccessStatusCode();
 
                     // Get content type from the response if available
@@ -2070,7 +1966,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                     // Clear existing Backdrop images before saving the new one
                     await ClearItemImages(jellyfinItem, ImageType.Backdrop).ConfigureAwait(false);
 
-                    var response = await httpClient.GetAsync(plexItem.ArtUrl).ConfigureAwait(false);
+                    var response = await GetPlexImageAsync(httpClient, plexItem.ArtUrl).ConfigureAwait(false);
                     response.EnsureSuccessStatusCode();
 
                     // Get content type from the response if available
@@ -2307,6 +2203,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
         /// Syncs artwork for all items in all selected libraries.
         /// </summary>
         /// <param name="plexClient">The Plex client.</param>
+        /// <param name="jellyfinIndex">The Jellyfin item index used to match Plex items.</param>
         /// <param name="dryRun">If true, changes will not be applied, only reported.</param>
         /// <param name="syncStatus">Optional sync status object for progress tracking.</param>
         /// <returns>The number of items with artwork updated.</returns>
@@ -2396,7 +2293,7 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                                                        $"Item {processedItems} of {totalItems} ({plexItem.Title})";
                                 }
                                 _logger.LogProcessingItemArtwork(plexItem.Title);
-                                var jellyfinItem = jellyfinIndex.FindMatch(plexItem);
+                                var jellyfinItem = await MatchAsync(jellyfinIndex, plexClient, plexItem).ConfigureAwait(false);
                                 if (jellyfinItem != null)
                                 {
                                     _logger.LogMatchedItem(plexItem.Title, jellyfinItem.Id);
@@ -2786,6 +2683,14 @@ namespace Jellyfin.Plugin.Plexyfin.Api
                         syncStatus.Message = "Sync completed successfully.";
                         syncStatus.EndTime = DateTime.UtcNow;
                     }
+                    catch (PlexRequestException ex)
+                    {
+                        _logger.LogErrorBackgroundSync(ex);
+                        syncStatus.IsComplete = true;
+                        syncStatus.Progress = 100;
+                        syncStatus.Message = ex.Message;
+                        syncStatus.EndTime = DateTime.UtcNow;
+                    }
                     catch (HttpRequestException ex)
                     {
                         _logger.LogErrorBackgroundSync(ex);
@@ -2935,83 +2840,82 @@ namespace Jellyfin.Plugin.Plexyfin.Api
         }
 
         /// <summary>
-        /// API endpoint for testing the Plex connection.
+        /// Body of a Plex connection test.
+        /// </summary>
+        public class TestConnectionRequest
+        {
+            /// <summary>Gets or sets the Plex server URL.</summary>
+            public string? Url { get; set; }
+
+            /// <summary>Gets or sets the Plex API token.</summary>
+            public string? Token { get; set; }
+        }
+
+        /// <summary>
+        /// Tests the Plex connection and lists its libraries. The URL and token are only
+        /// saved when the connection works.
+        /// </summary>
+        /// <param name="request">The Plex URL and token.</param>
+        /// <returns>The available libraries, or an error message.</returns>
+        [HttpPost("test-connection")]
+        [Authorize(Policy = "RequiresElevation")]
+        public Task<ActionResult> TestConnection([FromBody] TestConnectionRequest request)
+            => TestConnectionCore(request?.Url, request?.Token);
+
+        /// <summary>
+        /// Tests the Plex connection (older configuration pages; the token is in the URL,
+        /// prefer the POST form).
         /// </summary>
         /// <param name="url">The Plex server URL.</param>
         /// <param name="token">The Plex API token.</param>
-        /// <returns>The available libraries.</returns>
+        /// <returns>The available libraries, or an error message.</returns>
         [HttpGet("test-connection")]
         [Authorize(Policy = "RequiresElevation")]
-        public async Task<ActionResult> TestConnection(
-            [Required] Uri url,
-            [Required] string token)
+        public Task<ActionResult> TestConnectionGet([FromQuery] string? url, [FromQuery] string? token)
+            => TestConnectionCore(url, token);
+
+        private async Task<ActionResult> TestConnectionCore(string? url, string? token)
         {
-            // Validate parameters
-            if (url == null)
+            if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(token))
             {
-                throw new ArgumentNullException(nameof(url));
+                return Ok(new { success = false, error = "The Plex server URL and token are required." });
             }
 
-            if (string.IsNullOrEmpty(token))
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
             {
-                throw new ArgumentNullException(nameof(token));
+                return Ok(new { success = false, error = $"'{url}' is not a valid Plex URL (expected e.g. http://192.168.1.10:32400)." });
             }
 
             try
             {
                 var config = Plugin.Instance!.Configuration;
-                var plexClient = new PlexClient(_httpClientFactory, _logger, url, token, config);
+                var plexClient = new PlexClient(_httpClientFactory, _logger, uri, token.Trim(), config);
                 var libraries = await plexClient.GetLibraries().ConfigureAwait(false);
 
-                // Mark libraries as selected if they're in the SelectedLibraries list
                 var selectedLibraries = config.SelectedLibraries ?? new List<string>();
                 foreach (var library in libraries)
                 {
                     library.IsSelected = selectedLibraries.Contains(library.Id);
                 }
 
-                // Save the URL and token to the configuration
-                config.PlexServerUrl = url.ToString();
-                config.PlexApiToken = token;
+                // Only a working URL + token is saved.
+                config.PlexServerUrl = uri.ToString();
+                config.PlexApiToken = token.Trim();
                 Plugin.Instance.SaveConfiguration();
 
-                return Ok(new {
+                return Ok(new
+                {
                     success = true,
-                    message = "Successfully connected to Plex Media Server",
-                    libraries = libraries
+                    message = libraries.Count == 0
+                        ? "Connected to Plex, but the server reports no libraries for this token."
+                        : "Successfully connected to Plex Media Server",
+                    libraries
                 });
             }
-            catch (HttpRequestException ex)
+            catch (PlexRequestException ex)
             {
                 _logger.LogErrorTestingPlexConnection(ex);
-                return Ok(new {
-                    success = false,
-                    error = $"Error connecting to Plex: {ex.Message}"
-                });
-            }
-            catch (UriFormatException ex)
-            {
-                _logger.LogErrorTestingPlexConnection(ex);
-                return Ok(new {
-                    success = false,
-                    error = $"Invalid Plex URL: {ex.Message}"
-                });
-            }
-            catch (InvalidOperationException ex)
-            {
-                _logger.LogErrorTestingPlexConnection(ex);
-                return Ok(new {
-                    success = false,
-                    error = $"Invalid operation when connecting to Plex: {ex.Message}"
-                });
-            }
-            catch (ArgumentException ex)
-            {
-                _logger.LogErrorTestingPlexConnection(ex);
-                return Ok(new {
-                    success = false,
-                    error = $"Invalid argument when connecting to Plex: {ex.Message}"
-                });
+                return Ok(new { success = false, error = ex.Message });
             }
         }
 
@@ -3073,6 +2977,14 @@ namespace Jellyfin.Plugin.Plexyfin.Api
 
                             _logger.LogDryRunCompleted(totalChanges, result.Details.CollectionsToAdd.Count, result.Details.CollectionsToUpdate.Count);
                         }
+                    }
+                    catch (PlexRequestException ex)
+                    {
+                        _logger.LogErrorBackgroundDryRun(ex);
+                        syncStatus.IsComplete = true;
+                        syncStatus.Progress = 100;
+                        syncStatus.Message = ex.Message;
+                        syncStatus.EndTime = DateTime.UtcNow;
                     }
                     catch (HttpRequestException ex)
                     {

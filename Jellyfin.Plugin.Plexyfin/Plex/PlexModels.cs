@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System;
 using System.Text.Json.Serialization;
 
@@ -110,6 +111,13 @@ namespace Jellyfin.Plugin.Plexyfin.Plex {
         /// </summary>
         [JsonPropertyName("isSelected")]
         public bool IsSelected { get; set; }
+
+        /// <summary>
+        /// Gets or sets the library's folders as Plex sees them (used to pair Plex
+        /// libraries with Jellyfin libraries when matching items).
+        /// </summary>
+        [JsonPropertyName("locations")]
+        public List<string> Locations { get; set; } = new List<string>();
     }
 
     /// <summary>
@@ -181,6 +189,18 @@ namespace Jellyfin.Plugin.Plexyfin.Plex {
         /// </summary>
         [JsonPropertyName("updatedAt")]
         public DateTimeOffset? UpdatedAt { get; set; }
+
+        /// <summary>
+        /// Gets or sets the release year, if Plex has one.
+        /// </summary>
+        [JsonPropertyName("year")]
+        public int? Year { get; set; }
+
+        /// <summary>
+        /// Gets or sets the ID of the Plex library (section) the item is in.
+        /// </summary>
+        [JsonPropertyName("libraryId")]
+        public string? LibraryId { get; set; }
     }
 
     /// <summary>

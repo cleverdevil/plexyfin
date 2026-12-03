@@ -3,8 +3,8 @@
 #
 # releases/<version>.json is the source of truth: it becomes the zip's
 # meta.json unchanged, and its targetAbi picks the Jellyfin line to build
-# against (10.10.x -> net8 / Jellyfin 10.10, 10.11.x -> net9 / 10.11,
-# 12.x -> net10 / 12). Writes <outdir>/Plexyfin_<version>.zip (plugin DLL +
+# against (10.11.x -> net9 / Jellyfin 10.11, 12.x -> net10 / 12). Releases
+# for 10.10 and older (<= 0.6.3.0) were built by the old scripts. Writes <outdir>/Plexyfin_<version>.zip (plugin DLL +
 # meta.json, the layout Jellyfin installs) and <outdir>/release.env with
 # VERSION, ZIP, MD5 and TARGET_ABI for the release workflow.
 # Works on Linux and macOS; never edits tracked files.
@@ -21,7 +21,6 @@ TARGET_ABI=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ta
 FILE_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$REL")
 [ "$FILE_VERSION" = "$VERSION" ] || { echo "$REL says version $FILE_VERSION" >&2; exit 1; }
 case "$TARGET_ABI" in
-  10.10.*) TARGET=10.10 ;;
   10.11.*) TARGET=10.11 ;;
   12.*)    TARGET=12 ;;
   *) echo "unsupported targetAbi $TARGET_ABI" >&2; exit 1 ;;
