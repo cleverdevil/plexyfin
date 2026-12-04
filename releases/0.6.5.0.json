@@ -1,0 +1,13 @@
+{
+  "name": "Plexyfin",
+  "id": "b9f0c474-e9a8-4292-ae41-eb3c1542f4cd",
+  "guid": "b9f0c474-e9a8-4292-ae41-eb3c1542f4cd",
+  "version": "0.6.5.0",
+  "overview": "Plugin for Jellyfin that syncs collections and artwork from Plex to Jellyfin",
+  "description": "Syncs collections, artwork, and their metadata from your Plex Media Server to Jellyfin.",
+  "owner": "cleverdevil",
+  "category": "Metadata",
+  "targetAbi": "10.11.0.0",
+  "changelog": "- Built for Jellyfin 10.11 (.NET 9); Jellyfin 12 servers get 0.7.1, which has the same fix\n- Security: artwork downloads now send the Plex token as a header. Every earlier release put it in image URLs, so it was written to Jellyfin's log; consider generating a new Plex token after updating\n- The token is only ever sent to your Plex server, never to artwork hosted elsewhere",
+  "imageUrl": "https://raw.githubusercontent.com/cleverdevil/plexyfin/main/metadata/stable/banner.jpg"
+}

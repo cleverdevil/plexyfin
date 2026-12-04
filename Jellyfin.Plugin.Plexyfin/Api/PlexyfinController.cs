@@ -164,9 +164,12 @@ namespace Jellyfin.Plugin.Plexyfin.Api
         /// </summary>
         private async Task<HttpResponseMessage> GetPlexImageAsync(HttpClient httpClient, Uri url)
         {
+            var config = Plugin.Instance?.Configuration;
+            var plexBaseUrl = new Uri(string.IsNullOrEmpty(config?.PlexServerUrl) ? "http://localhost" : config.PlexServerUrl);
             for (int attempt = 1; ; attempt++)
             {
-                var response = await httpClient.GetAsync(url).ConfigureAwait(false);
+                using var request = PlexClient.ImageRequest(url, plexBaseUrl, config?.PlexApiToken);
+                var response = await httpClient.SendAsync(request).ConfigureAwait(false);
                 if (!PlexClient.IsBusy(response.StatusCode) || attempt >= 4)
                 {
                     return response;
